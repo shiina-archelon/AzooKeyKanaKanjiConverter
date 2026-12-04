@@ -16,7 +16,7 @@ protocol ZenzCompatibleInputLanguageModelContext {
 }
 
 struct ZenzFiniteHistoryCacheDescriptor {
-    var namespace: String
+    var namespace: UUID
     var tokenLimit: Int
 }
 
@@ -25,30 +25,15 @@ extension ZenzCompatibleInputLanguageModelContext {
 }
 
 struct NGramContext: ZenzCompatibleInputLanguageModelContext {
-    private let model: EfficientNGram
-    private let tokenizer: ZenzTokenizer
-
-    init(
-        model: EfficientNGram,
-        cacheNamespace: String,
-        historyTokenLimit: Int,
-        tokenizer: ZenzTokenizer = .init()
-    ) {
-        self.model = model
-        self.cacheNamespace = cacheNamespace
-        self.historyTokenLimit = historyTokenLimit
-        self.tokenizer = tokenizer
-    }
-
-    private let cacheNamespace: String
-    private let historyTokenLimit: Int
+    let model: NGramTypoCorrectionModel
+    let tokenizer: ZenzTokenizer
 
     var vocabSize: Int {
         self.tokenizer.vocabSize
     }
 
     var finiteHistoryCacheDescriptor: ZenzFiniteHistoryCacheDescriptor? {
-        .init(namespace: self.cacheNamespace, tokenLimit: self.historyTokenLimit)
+        .init(namespace: self.model.generation, tokenLimit: max(0, self.model.configuration.n - 1))
     }
 
     func encodeRaw(_ text: String) -> [Int] {
@@ -64,7 +49,7 @@ struct NGramContext: ZenzCompatibleInputLanguageModelContext {
     }
 
     func nextLogProbs(promptTokenIDs: [Int], emittedTokenIDs: [Int]) -> [Float]? {
-        let probs = self.model.bulkPredict(promptTokenIDs + emittedTokenIDs)
+        let probs = self.model.probabilities(for: promptTokenIDs + emittedTokenIDs)
         guard probs.count == self.vocabSize else {
             return nil
         }

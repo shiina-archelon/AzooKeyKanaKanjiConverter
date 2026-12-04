@@ -121,11 +121,17 @@ struct ZenzaiTypoGenerationMetrics: Sendable, Equatable {
 
 /// 同じ有限履歴またはtoken prefixから得た次token分布と、その派生計算を共有する。
 private final class ZenzaiTypoLMDistribution: @unchecked Sendable {
-    init(nextLogProbs: [Float]) {
-        self.nextLogProbs = nextLogProbs
+    init(_ distribution: NGramLogProbabilities, shared: Bool) {
+        self.retained = shared ? nil : distribution
+        self.sharedDistribution = shared ? distribution : nil
     }
 
-    let nextLogProbs: [Float]
+    private let retained: NGramLogProbabilities?
+    private weak var sharedDistribution: NGramLogProbabilities?
+
+    var nextLogProbs: [Float]? {
+        (self.retained ?? self.sharedDistribution)?.values
+    }
     var pendingProxyLogProbs: [String: Float] = [:]
     var topCharacters: [Int: [Character]] = [:]
 }
@@ -191,8 +197,7 @@ final class ZenzaiTypoGenerationCache {
     fileprivate var cachedInputStyle: InputStyle?
     fileprivate var inputTransitionCache: [ZenzaiTypoInputTransitionKey: ZenzaiTypoInputTransitionValue] = [:]
     fileprivate var pendingFirstTokenIDsCache: [String: [Int]] = [:]
-    fileprivate var finiteHistoryCacheNamespace: String?
-    fileprivate var finiteHistoryDistributions: [[Int]: ZenzaiTypoLMDistribution] = [:]
+    fileprivate var finiteHistoryCacheNamespace: UUID?
     fileprivate var incrementalCheckpoint: ZenzaiTypoIncrementalCheckpoint?
     var lastMetrics = ZenzaiTypoGenerationMetrics()
 
@@ -208,7 +213,6 @@ final class ZenzaiTypoGenerationCache {
         self.inputTransitionCache = [:]
         self.pendingFirstTokenIDsCache = [:]
         self.finiteHistoryCacheNamespace = nil
-        self.finiteHistoryDistributions = [:]
         self.incrementalCheckpoint = nil
     }
 
@@ -219,18 +223,14 @@ final class ZenzaiTypoGenerationCache {
         self.tokenCharCache = [:]
         self.pendingFirstTokenIDsCache = [:]
         self.finiteHistoryCacheNamespace = nil
-        self.finiteHistoryDistributions = [:]
         self.incrementalCheckpoint = nil
     }
 }
 
-/// n-gram 言語モデルのロード結果をセッション単位で再利用するためのコンテナ。
+/// 変換器の従来のAPIで使うトークナイザーと、読み込み診断の状態。
 final class NGramCache {
-    fileprivate var model: EfficientNGram?
-    fileprivate var resolvedPrefix: String?
-    fileprivate var n: Int = 5
-    fileprivate var d: Double = 0.75
-    fileprivate var loadAttempted: Bool = false
+    fileprivate lazy var tokenizer = ZenzTokenizer()
+    fileprivate var loadAttempted = false
 }
 
 /// キー配置ごとの近傍分布を表すトポロジー。
@@ -475,6 +475,8 @@ enum ZenzaiTypoCandidateGenerator {
                 return
             }
             self.cache.cachedInputStyle = inputStyle
+            self.cache.lmRootState = ZenzaiTypoLMState(emittedTokenIDs: [])
+            self.cache.lmCachedDistributionCount = 0
             self.cache.inputTransitionCache = [:]
             self.cache.pendingFirstTokenIDsCache = [:]
             self.cache.incrementalCheckpoint = nil
@@ -611,45 +613,36 @@ enum ZenzaiTypoCandidateGenerator {
 
         mutating func nextLogProbs(emittedLMState: ZenzaiTypoLMState) -> [Float]? {
             self.metrics?.value.lmRequestCount += 1
-            if let cached = emittedLMState.distribution {
+            if let cached = emittedLMState.distribution?.nextLogProbs {
                 self.metrics?.value.lmCacheHitCount += 1
-                return cached.nextLogProbs
+                return cached
             }
-            let finiteHistoryKey: [Int]? = if let descriptor = self.context.finiteHistoryCacheDescriptor {
-                if descriptor.tokenLimit == 0 {
-                    []
-                } else if emittedLMState.emittedTokenIDs.count >= descriptor.tokenLimit {
-                    Array(emittedLMState.emittedTokenIDs.suffix(descriptor.tokenLimit))
-                } else {
-                    Array(
-                        (self.cache.promptTokenIDs + emittedLMState.emittedTokenIDs)
-                            .suffix(descriptor.tokenLimit)
-                    )
-                }
-            } else {
-                nil
+            let shared = NGramDistributionCache.shared
+            let key = self.context.finiteHistoryCacheDescriptor.map { descriptor in
+                let emitted = emittedLMState.emittedTokenIDs
+                let limit = descriptor.tokenLimit
+                let history = emitted.count >= limit
+                    ? Array(emitted.suffix(limit))
+                    : Array((self.cache.promptTokenIDs + emitted).suffix(limit))
+                return NGramDistributionCache.Key(generation: descriptor.namespace, history: history)
             }
-            if let finiteHistoryKey,
-               let cached = self.cache.finiteHistoryDistributions[finiteHistoryKey] {
+            if let key, let cached = shared.value(for: key) {
                 self.metrics?.value.lmCacheHitCount += 1
-                emittedLMState.distribution = cached
-                return cached.nextLogProbs
+                emittedLMState.distribution = .init(cached, shared: true)
+                return cached.values
             }
             self.metrics?.value.lmEvaluationCount += 1
-            let values = self.context.nextLogProbs(
+            guard let values = self.context.nextLogProbs(
                 promptTokenIDs: self.cache.promptTokenIDs,
                 emittedTokenIDs: emittedLMState.emittedTokenIDs
-            )
-            guard let values else {
+            ) else {
                 return nil
             }
-            let distribution = ZenzaiTypoLMDistribution(nextLogProbs: values)
-            emittedLMState.distribution = distribution
-            if let finiteHistoryKey {
-                self.cache.finiteHistoryDistributions[finiteHistoryKey] = distribution
-            }
+            let distribution = NGramLogProbabilities(values)
+            let stored = key.map { shared.insert(distribution, for: $0) } ?? distribution
+            emittedLMState.distribution = .init(stored, shared: key != nil)
             self.cache.lmCachedDistributionCount += 1
-            return values
+            return stored.values
         }
     }
 
@@ -685,56 +678,14 @@ enum ZenzaiTypoCandidateGenerator {
             return nil
         }
 
-        let rawPrefix = ngramConfig.prefix.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawPrefix.isEmpty else {
-            return nil
-        }
-        let n = max(1, ngramConfig.n)
-        let d = ngramConfig.d
-
-        var trimmedUnderscorePrefix = rawPrefix
-        while trimmedUnderscorePrefix.last == "_" {
-            trimmedUnderscorePrefix.removeLast()
-        }
-        let candidatePrefixes = [rawPrefix, trimmedUnderscorePrefix].filter { !$0.isEmpty }.uniqued()
-        let requiredSuffixes = ["_c_abc.marisa", "_u_abx.marisa", "_u_xbc.marisa", "_r_xbx.marisa"]
-        let fileManager = FileManager.default
-
-        let resolvedPrefix = candidatePrefixes.first { prefix in
-            requiredSuffixes.allSatisfy { suffix in
-                fileManager.fileExists(atPath: prefix + suffix)
-            }
-        }
-
-        guard let resolvedPrefix else {
+        guard let model = NGramTypoCorrectionModel.load(configuration: ngramConfig) else {
             if !cache.loadAttempted {
                 debug("[Warning] ExperimentalTypoCorrectionConfig.languageModel=.ngram is set, but required n-gram files were not found.")
-                debug("[Warning] Checked prefixes: \(candidatePrefixes.joined(separator: ", "))")
                 cache.loadAttempted = true
             }
             return nil
         }
-
-        let model: EfficientNGram
-        if let existingModel = cache.model,
-           cache.resolvedPrefix == resolvedPrefix,
-           cache.n == n,
-           cache.d == d {
-            model = existingModel
-        } else {
-            let tokenizer = ZenzTokenizer()
-            model = EfficientNGram(baseFilename: resolvedPrefix, n: n, d: d, tokenizer: tokenizer)
-            cache.model = model
-            cache.resolvedPrefix = resolvedPrefix
-            cache.n = n
-            cache.d = d
-            cache.loadAttempted = true
-        }
-        return NGramContext(
-            model: model,
-            cacheNamespace: "\(resolvedPrefix)|n=\(n)|d=\(d.bitPattern)",
-            historyTokenLimit: max(0, n - 1)
-        )
+        return NGramContext(model: model, tokenizer: cache.tokenizer)
     }
 
     static func generate<Context: ZenzCompatibleInputLanguageModelContext>(
@@ -762,7 +713,7 @@ enum ZenzaiTypoCandidateGenerator {
                 metrics.value.lmCacheEntryCount = if cache.finiteHistoryCacheNamespace == nil {
                     cache.lmCachedDistributionCount
                 } else {
-                    cache.finiteHistoryDistributions.count
+                    NGramDistributionCache.shared.count
                 }
                 cache.lastMetrics = metrics.value
             }
@@ -812,6 +763,7 @@ enum ZenzaiTypoCandidateGenerator {
         metrics?.value.peakBeamSize = beam.count
 
         while completedStepCount < maxSteps {
+            guard !Task.isCancelled else { return [] }
             // 1文字追加後も探索が同一である範囲だけを保存する。observedCountは最大2なので、
             // current tailの2文字前へ到達する前ならisInputTail/reachesTailの分岐に触れない。
             if experimentalConfig.usesIncrementalCheckpoint,
