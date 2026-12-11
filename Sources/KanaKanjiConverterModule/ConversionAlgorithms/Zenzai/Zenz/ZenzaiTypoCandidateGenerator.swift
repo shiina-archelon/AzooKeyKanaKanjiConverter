@@ -55,6 +55,9 @@ public struct ExperimentalTypoCorrectionConfig: Sendable, Equatable, Hashable {
         self.gamma = gamma
     }
 
+    /// キー入力の探索で使う、入力表に渡す文字同士の距離。
+    public var keyNeighborDistances: [Character: [Character: Float]]?
+
     public var languageModel: LanguageModel
     public var beamSize: Int
     public var topK: Int
@@ -235,14 +238,16 @@ final class NGramCache {
 
 /// キー配置ごとの近傍分布を表すトポロジー。
 private struct KeyTopology: Sendable {
-    enum ID: String, Sendable {
-        case macOSStandardQwerty
-        case iOSStandardQwerty
-        case iOSStandardFlickTenkey
+    private let neighborDistancesByCharacter: [Character: [Character: Float]]
+
+    init(neighborDistancesByCharacter: [Character: [Character: Float]]) {
+        self.neighborDistancesByCharacter = neighborDistancesByCharacter
     }
 
-    let id: ID
-    private let neighborDistancesByCharacter: [Character: [Character: Float]]
+    func normalized(_ character: Character) -> Character {
+        if neighborDistancesByCharacter[character] != nil { return character }
+        return character.lowercased().first ?? character
+    }
 
     func neighborDistances(around character: Character) -> [Character: Float] {
         self.neighborDistancesByCharacter[character, default: [:]]
@@ -250,7 +255,6 @@ private struct KeyTopology: Sendable {
 
     /// magic keyboardの配置を基にしたQWERTY近傍座標。単位距離はキー間隔1つ分。
     static let macOSStandardQwerty = KeyTopology(
-        id: .macOSStandardQwerty,
         neighborDistancesByCharacter: Self.buildCoordinateNeighborDistances(
             coordinates: [
                 "1": (-1.0, 0), "2": (0.25, 0), "3": (1.25, 0), "4": (2.25, 0), "5": (3.25, 0), "6": (4.25, 0), "7": (5.25, 0), "8": (6.25, 0), "9": (7.25, 0), "0": (8.25, 0), "-": (9.25, 0), "^": (10.25, 0),
@@ -263,7 +267,6 @@ private struct KeyTopology: Sendable {
 
     /// iOSのフルキーボード配置を基にしたQWERTY近傍座標。単位距離はキー間隔1つ分。Macと比べて横幅が狭く、縦幅が広い。
     static let iOSStandardQwerty = KeyTopology(
-        id: .iOSStandardQwerty,
         neighborDistancesByCharacter: Self.buildCoordinateNeighborDistances(
             coordinates: [
                 "q": (0.00, 1.0), "w": (1.00, 1.0), "e": (2.00, 1.0), "r": (3.00, 1.0), "t": (4.00, 1.0), "y": (5.00, 1.0), "u": (6.00, 1.0), "i": (7.00, 1.0), "o": (8.00, 1.0), "p": (9.00, 1.0),
@@ -274,7 +277,6 @@ private struct KeyTopology: Sendable {
     )
 
     static let iOSStandardFlickTenkey = KeyTopology(
-        id: .iOSStandardFlickTenkey,
         neighborDistancesByCharacter: Self.buildTenkeyNeighborDistances(groups: [
             "アイウエオ",
             "カキクケコ",
@@ -646,7 +648,7 @@ enum ZenzaiTypoCandidateGenerator {
         }
     }
 
-    private static func canonicalCharacter(for piece: InputPiece) -> Character? {
+    private static func canonicalCharacter(for piece: InputPiece, topology: KeyTopology) -> Character? {
         let raw: Character?
         switch piece {
         case let .character(c):
@@ -659,12 +661,11 @@ enum ZenzaiTypoCandidateGenerator {
         guard let raw else {
             return nil
         }
-        let lowered = String(raw).lowercased()
-        return lowered.first ?? raw
+        return topology.normalized(raw)
     }
 
     private static func neighborDistances(for piece: InputPiece, topology: KeyTopology) -> [Character: Float] {
-        guard let observed = Self.canonicalCharacter(for: piece) else {
+        guard let observed = Self.canonicalCharacter(for: piece, topology: topology) else {
             return [:]
         }
         return topology.neighborDistances(around: observed)
@@ -698,7 +699,10 @@ enum ZenzaiTypoCandidateGenerator {
     ) -> [ZenzaiTypoCandidate] {
         let metrics = experimentalConfig.collectsPerformanceMetrics ? MetricsRecorder() : nil
         cache.lastMetrics = .init()
-        let mode = Self.resolveGenerationConfig(inputStyle: inputStyle)
+        var mode = Self.resolveGenerationConfig(inputStyle: inputStyle)
+        if mode.observedSource == .composingInput, let distances = experimentalConfig.keyNeighborDistances {
+            mode.keyTopology = KeyTopology(neighborDistancesByCharacter: distances)
+        }
         let observedElements = Self.observedElements(
             composingText: composingText,
             source: mode.observedSource,
@@ -903,7 +907,7 @@ enum ZenzaiTypoCandidateGenerator {
         var result: [ObservedElement] = []
         result.reserveCapacity(composingText.input.count)
         for element in composingText.input {
-            guard let normalized = Self.canonicalCharacter(for: element.piece) else {
+            guard let normalized = Self.canonicalCharacter(for: element.piece, topology: keyTopology) else {
                 continue
             }
             result.append(makeElement(inputPiece: element.piece, character: normalized))

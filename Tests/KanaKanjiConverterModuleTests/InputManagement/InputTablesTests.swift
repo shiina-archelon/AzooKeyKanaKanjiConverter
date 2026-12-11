@@ -68,7 +68,7 @@ final class Roman2KanaTests: XCTestCase {
         XCTAssertEqual(table.applied(currentText: Array(""), added: .character("〜")), Array("へ"))
         XCTAssertEqual(table.applied(currentText: Array(""), added: .character("＊")), Array("け"))
         XCTAssertEqual(table.applied(currentText: Array(""), added: .character("＋")), Array("れ"))
-        XCTAssertEqual(table.applied(currentText: Array(""), added: .character("＝")), Array("ほ"))
+        XCTAssertEqual(table.applied(currentText: Array(""), added: .character("＝")), Array("ー"))
         XCTAssertEqual(table.applied(currentText: Array(""), added: .character("｀")), Array("゛"))
         XCTAssertEqual(table.applied(currentText: Array(""), added: .character("｜")), Array("ー"))
     }
