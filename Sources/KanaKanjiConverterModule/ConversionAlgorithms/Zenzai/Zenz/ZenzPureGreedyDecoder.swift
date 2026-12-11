@@ -12,7 +12,7 @@ struct ZenzPureGreedyDecoder {
         let vocabSize = Int(context.vocabSize)
         while promptTokens.count - initialCount < maxCount {
             let startOffset = promptTokens.count - 1
-            guard let logits = context.evaluationLogits(tokens: promptTokens, startOffset: startOffset) else {
+            guard let logits = context.logits(tokens: promptTokens, startOffset: startOffset) else {
                 debug("logits unavailable")
                 return ""
             }

@@ -53,23 +53,7 @@ struct NGramContext: ZenzCompatibleInputLanguageModelContext {
         guard probs.count == self.vocabSize else {
             return nil
         }
-        return Self.normalizeLogProbs(probs.map { logf(max(Float($0), 1e-20)) })
-    }
-
-    private static func normalizeLogProbs(_ values: [Float]) -> [Float] {
-        guard let maxLogProb = values.max() else {
-            return values
-        }
-        var normalized = values
-        var sumExp: Float = 0
-        for value in normalized {
-            sumExp += expf(value - maxLogProb)
-        }
-        let logSumExp = maxLogProb + logf(sumExp)
-        for index in normalized.indices {
-            normalized[index] -= logSumExp
-        }
-        return normalized
+        return normalizeLogProbs(probs.map { logf(max(Float($0), 1e-20)) })
     }
 }
 
@@ -93,26 +77,25 @@ extension ZenzContext: ZenzCompatibleInputLanguageModelContext {
             return nil
         }
         let startOffset = fullTokenIDs.count - 1
-        guard let logits = self.inputPredictionLogits(tokens: fullTokenIDs, startOffset: startOffset) else {
+        guard let logits = self.logits(tokens: fullTokenIDs, startOffset: startOffset) else {
             return nil
         }
-        var logitValues: [Float] = Array(repeating: 0, count: self.vocabSize)
-        var maxLogit: Float = -.infinity
-        for index in logitValues.indices {
-            let value = logits[index]
-            logitValues[index] = value
-            if value > maxLogit {
-                maxLogit = value
-            }
-        }
-        var sumExp: Float = 0
-        for value in logitValues {
-            sumExp += expf(value - maxLogit)
-        }
-        let logSumExp = maxLogit + logf(sumExp)
-        for index in logitValues.indices {
-            logitValues[index] -= logSumExp
-        }
-        return logitValues
+        return normalizeLogProbs(logits)
     }
+}
+
+private func normalizeLogProbs(_ values: [Float]) -> [Float] {
+    guard let maxLogProb = values.max() else {
+        return values
+    }
+    var normalized = values
+    var sumExp: Float = 0
+    for value in normalized {
+        sumExp += expf(value - maxLogProb)
+    }
+    let logSumExp = maxLogProb + logf(sumExp)
+    for index in normalized.indices {
+        normalized[index] -= logSumExp
+    }
+    return normalized
 }

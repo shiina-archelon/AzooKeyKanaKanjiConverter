@@ -50,7 +50,7 @@ struct ZenzInputTextGenerator {
 
         for _ in 0..<count {
             let startOffset = promptTokens.count - 1
-            guard let logits = context.inputPredictionLogits(tokens: promptTokens, startOffset: startOffset) else {
+            guard let logits = context.logits(tokens: promptTokens, startOffset: startOffset) else {
                 debug("logits unavailable")
                 break
             }

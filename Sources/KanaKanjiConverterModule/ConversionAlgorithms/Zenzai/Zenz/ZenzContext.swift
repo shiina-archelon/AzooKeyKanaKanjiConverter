@@ -341,18 +341,17 @@ private final class SharedZenzModelCache: @unchecked Sendable {
 
 final class ZenzContext {
     private let sharedModel: SharedZenzModel
-    private var context: OpaquePointer
+    private let context: OpaquePointer
     private var batch: llama_batch
-    private var prevInputBySeq: [llama_seq_id: [llama_token]] = [:]
-
-    private let n_len: Int32 = 512
-    private let evalSeqId: llama_seq_id = 0
-    private let inputPredictionSeqId: llama_seq_id = 1
+    private static let tokenLimit = 512
+    private static let sequenceLimit = 4
+    private let inference = ZenzInferenceQueue(sequenceLimit: sequenceLimit, tokenLimit: tokenLimit)
+    private var previousInputs = Array(repeating: [llama_token](), count: sequenceLimit)
 
     private init(sharedModel: SharedZenzModel, context: OpaquePointer) {
         self.sharedModel = sharedModel
         self.context = context
-        self.batch = llama_batch_init(512, 0, 1)
+        self.batch = llama_batch_init(Int32(Self.tokenLimit), 0, 1)
     }
 
     deinit {
@@ -364,11 +363,12 @@ final class ZenzContext {
         let n_threads = self.inferenceThreadCount
         debug("Using \(n_threads) threads")
         var ctx_params = llama_context_default_params()
-        ctx_params.n_ctx = 512
+        ctx_params.n_ctx = numericCast(Self.tokenLimit)
+        ctx_params.n_seq_max = numericCast(Self.sequenceLimit)
         ctx_params.flash_attn = true
         ctx_params.n_threads       = Int32(n_threads)
         ctx_params.n_threads_batch = Int32(n_threads)
-        ctx_params.n_batch = 512
+        ctx_params.n_batch = numericCast(Self.tokenLimit)
         #if Zenzai || ZenzaiCPU
         ctx_params.n_ubatch = 64
         #endif
@@ -445,75 +445,60 @@ final class ZenzContext {
         return ZenzContext(sharedModel: sharedModel, context: context)
     }
 
-    func resetContext() throws {
-        llama_free(self.context)
-        var params = Self.ctx_params
-        #if ZenzaiCPU
-        params.offload_kqv = false
-        #endif
-        let context = llama_init_from_model(self.sharedModel.model, params)
-        guard let context else {
-            debug("Could not load context!")
-            throw ZenzError.couldNotLoadContext
-        }
-        self.context = context
-        self.prevInputBySeq = [:]
-    }
-
-    private func getLogits(tokens: [llama_token], logits_start_index: Int = 0, seqId: llama_seq_id = 0) -> UnsafeMutablePointer<Float>? {
-        let currentPrevInput = self.prevInputBySeq[seqId] ?? []
-        var effectivePrevInput = currentPrevInput
-
-        // Try to copy KV cache from the other sequence if it gives a longer prefix match.
-        let otherSeqId: llama_seq_id? = if seqId == evalSeqId {
-            inputPredictionSeqId
-        } else if seqId == inputPredictionSeqId {
-            evalSeqId
-        } else {
-            nil
-        }
-        if let otherSeqId, let otherPrevInput = self.prevInputBySeq[otherSeqId] {
-            let currentPrefix = currentPrevInput.commonPrefix(with: tokens).count
-            let otherPrefix = otherPrevInput.commonPrefix(with: tokens).count
-            if otherPrefix > currentPrefix {
-                let copiedPrefixCount = min(otherPrefix, logits_start_index)
-                if copiedPrefixCount > 0 {
-                    llama_kv_cache_seq_rm(context, seqId, 0, -1)
-                    llama_kv_cache_seq_cp(context, otherSeqId, seqId, 0, llama_pos(copiedPrefixCount))
-                    effectivePrevInput = otherPrevInput
-                }
+    func logits(tokens: [llama_token], startOffset: Int) -> [Float]? {
+        inference.evaluate(.init(tokens: tokens, startOffset: startOffset)) { inputs in
+            if let results = decode(inputs) { return results }
+            // 失敗したdecodeはKVの一部を変更し得る。各系列を独立に再試行する。
+            return inputs.map { input in
+                clearSequences()
+                let value = decode([input])?.first
+                if value == nil { clearSequences() }
+                return value
             }
         }
+    }
 
-        // Manage KV cache: remove entries that differ from previous input
-        let prefixCacheCount: Int
-        do {
-            let pos_max = llama_kv_cache_seq_pos_max(self.context, seqId)
-            debug("pos max:", pos_max, "prevInput count:", effectivePrevInput.count, "tokens count:", tokens.count)
-            let commonTokens = effectivePrevInput.commonPrefix(with: tokens)
-            // Remove KV cache from position commonTokens.count onwards to recompute divergent part
-            // removed range: [llama_pos(commonTokens.count), inf)
-            prefixCacheCount = min(commonTokens.count, logits_start_index)
-            llama_kv_cache_seq_rm(context, seqId, llama_pos(prefixCacheCount), -1)
-            debug("new pos max:", llama_kv_cache_seq_pos_max(self.context, seqId), "commonTokens:", commonTokens.count)
+    private func clearSequences() {
+        for slot in previousInputs.indices {
+            llama_kv_cache_seq_rm(context, llama_seq_id(slot), 0, -1)
+            previousInputs[slot].removeAll()
         }
-        self.batch.n_tokens = 0
-        let n_ctx = llama_n_ctx(context)
-        let n_kv_req = tokens.count + (Int(n_len) - tokens.count)
-        if n_kv_req > n_ctx {
-            debug("error: n_kv_req > n_ctx, the required KV cache size is not big enough")
+    }
+
+    /// 推論キューの実行者だけがKV・batch・nativeの出力バッファに触れる。
+    private func decode(_ inputs: [ZenzInferenceQueue.Input]) -> [[Float]]? {
+        var available = Array(previousInputs.indices)
+        batch.n_tokens = 0
+        for input in inputs {
+            // 保存済みの先頭部分が最も長く一致する系列を再利用する。
+            let prefix = input.tokens.prefix(input.startOffset)
+            let matches = available.map { previousInputs[$0].commonPrefix(with: prefix).count }
+            let index = matches.indices.max { matches[$0] < matches[$1] }!
+            let slot = available.remove(at: index)
+            let reuseCount = matches[index]
+            let id = llama_seq_id(slot)
+            llama_kv_cache_seq_rm(context, id, llama_pos(reuseCount), -1)
+            for i in reuseCount..<input.tokens.count {
+                llama_batch_add(&batch, input.tokens[i], llama_pos(i), [id], logits: i >= input.startOffset)
+            }
+            previousInputs[slot] = input.tokens
         }
-        for i in tokens.indices.dropFirst(prefixCacheCount) {
-            llama_batch_add(&self.batch, tokens[i], Int32(i), [seqId], logits: logits_start_index <= i)
+        // 未使用系列は、今回の入力と合わせてKV容量に収まる限り残す。
+        var used = previousInputs.reduce(0) { $0 + $1.count }
+        for slot in available where used > Self.tokenLimit {
+            used -= previousInputs[slot].count
+            llama_kv_cache_seq_rm(context, llama_seq_id(slot), 0, -1)
+            previousInputs[slot].removeAll()
         }
-        // 評価
-        if llama_decode(context, self.batch) != 0 {
-            debug("llama_decode() failed")
+        guard llama_decode(context, batch) == 0, var next = llama_get_logits(context) else {
             return nil
         }
-        // update cached input for next call (for KV cache management)
-        self.prevInputBySeq[seqId] = tokens
-        return llama_get_logits(context)
+        // llama.cppは出力を要求したトークンの行だけを投入順に詰めて返す。
+        return inputs.map { input in
+            let count = (input.tokens.count - input.startOffset) * vocabSize
+            defer { next += count }
+            return Array(UnsafeBufferPointer(start: next, count: count))
+        }
     }
 
     func normalizeForModel(_ text: String) -> String {
@@ -538,14 +523,6 @@ final class ZenzContext {
 
     func encodeRaw(_ text: String, addBOS: Bool, addEOS: Bool = false) -> [llama_token] {
         self.tokenize(text: text, add_bos: addBOS, add_eos: addEOS)
-    }
-
-    func evaluationLogits(tokens: [llama_token], startOffset: Int) -> UnsafeMutablePointer<Float>? {
-        self.getLogits(tokens: tokens, logits_start_index: startOffset, seqId: evalSeqId)
-    }
-
-    func inputPredictionLogits(tokens: [llama_token], startOffset: Int) -> UnsafeMutablePointer<Float>? {
-        self.getLogits(tokens: tokens, logits_start_index: startOffset, seqId: inputPredictionSeqId)
     }
 
     var vocabSize: Int {

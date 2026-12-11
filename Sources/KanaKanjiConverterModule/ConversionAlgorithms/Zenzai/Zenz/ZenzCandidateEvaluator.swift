@@ -275,7 +275,7 @@ struct ZenzCandidateEvaluator {
         var altTokens = FixedSizeHeap<AlternativeHighProbToken>(size: requestRichCandidates ? 5 : 0)
         func evaluateTokenRange(
             _ range: Range<Int>,
-            logits: UnsafeMutablePointer<Float>,
+            logits: [Float],
             logitsStartIndex: Int
         ) -> CandidateEvaluationResult? {
             for i in range {
@@ -422,7 +422,7 @@ struct ZenzCandidateEvaluator {
             // token i の判定に必要なのは token i - 1 のlogitsまでなので、
             // 最終候補token自体はdecodeしない。
             let evaluationTokens = Array(tokens.dropLast())
-            guard let logits = context.evaluationLogits(
+            guard let logits = context.logits(
                 tokens: evaluationTokens,
                 startOffset: startOffset
             ) else {

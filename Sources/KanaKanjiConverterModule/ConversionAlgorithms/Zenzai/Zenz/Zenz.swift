@@ -2,11 +2,7 @@ import EfficientNGram
 package import Foundation
 import SwiftUtils
 
-/// 同一モデルのnative contextをConverter間で共有する。
-///
-/// CPU推論を直列化することで、複数Converterが同時に18 MiBのKV cacheを保持する
-/// ことを避ける。context内のKV再利用は毎回完全なtoken prefixを照合するため、
-/// セッションを跨いでも推論結果には影響しない。
+/// 同じモデルの読み取り専用の重みと推論キューを共有する。
 private final class SharedZenzCache: @unchecked Sendable {
     static let shared = SharedZenzCache()
 
@@ -31,9 +27,8 @@ private final class SharedZenzCache: @unchecked Sendable {
 }
 
 package final class Zenz {
-    package var resourceURL: URL
-    private var zenzContext: ZenzContext?
-    private let inferenceLock = NSLock()
+    package let resourceURL: URL
+    private let zenzContext: ZenzContext
 
     package static func shared(resourceURL: URL) throws -> Zenz {
         try SharedZenzCache.shared.zenz(resourceURL: resourceURL)
@@ -75,26 +70,19 @@ package final class Zenz {
         memoizationCache: ZenzaiMemoizationCache,
         previousEvaluationPrompt: inout String?
     ) -> CandidateEvaluationResult {
-        self.inferenceLock.withLock {
-            guard let zenzContext else {
-                return .error
-            }
-            for candidate in candidates {
-                return ZenzCandidateEvaluator.evaluate(
-                    context: zenzContext,
-                    input: convertTarget.toKatakana(),
-                    inputCursorPosition: convertTargetCursorPosition,
-                    candidate: candidate,
-                    requestRichCandidates: requestRichCandidates,
-                    prefixConstraint: prefixConstraint,
-                    personalizationMode: personalizationMode,
-                    versionDependentConfig: versionDependentConfig,
-                    memoizationCache: memoizationCache,
-                    previousEvaluationPrompt: &previousEvaluationPrompt
-                )
-            }
-            return .error
-        }
+        guard let candidate = candidates.first else { return .error }
+        return ZenzCandidateEvaluator.evaluate(
+            context: zenzContext,
+            input: convertTarget.toKatakana(),
+            inputCursorPosition: convertTargetCursorPosition,
+            candidate: candidate,
+            requestRichCandidates: requestRichCandidates,
+            prefixConstraint: prefixConstraint,
+            personalizationMode: personalizationMode,
+            versionDependentConfig: versionDependentConfig,
+            memoizationCache: memoizationCache,
+            previousEvaluationPrompt: &previousEvaluationPrompt
+        )
     }
 
     func predictNextInputText(
@@ -106,34 +94,24 @@ package final class Zenz {
         versionDependentConfig: ConvertRequestOptions.ZenzaiVersionDependentMode,
         possibleNexts: [String] = []
     ) -> String {
-        self.inferenceLock.withLock {
-            guard let zenzContext else {
-                return ""
-            }
-            return ZenzInputTextGenerator.generate(
-                context: zenzContext,
-                leftSideContext: leftSideContext,
-                composingText: composingText,
-                count: count,
-                minLength: minLength,
-                maxEntropy: maxEntropy,
-                versionDependentConfig: versionDependentConfig,
-                possibleNexts: possibleNexts
-            )
-        }
+        return ZenzInputTextGenerator.generate(
+            context: zenzContext,
+            leftSideContext: leftSideContext,
+            composingText: composingText,
+            count: count,
+            minLength: minLength,
+            maxEntropy: maxEntropy,
+            versionDependentConfig: versionDependentConfig,
+            possibleNexts: possibleNexts
+        )
     }
 
     package func pureGreedyDecoding(pureInput: String, maxCount: Int = .max) -> String {
-        self.inferenceLock.withLock {
-            guard let zenzContext else {
-                return ""
-            }
-            return ZenzPureGreedyDecoder.decode(
-                context: zenzContext,
-                leftSideContext: pureInput,
-                maxCount: maxCount
-            )
-        }
+        return ZenzPureGreedyDecoder.decode(
+            context: zenzContext,
+            leftSideContext: pureInput,
+            maxCount: maxCount
+        )
     }
 
     func generateTypoCandidates(
@@ -143,18 +121,13 @@ package final class Zenz {
         experimentalConfig: ExperimentalTypoCorrectionConfig,
         cache: ZenzaiTypoGenerationCache
     ) -> [ZenzaiTypoCandidate] {
-        self.inferenceLock.withLock {
-            guard let zenzContext else {
-                return []
-            }
-            return ZenzaiTypoCandidateGenerator.generate(
-                context: zenzContext,
-                leftSideContext: leftSideContext,
-                composingText: composingText,
-                inputStyle: inputStyle,
-                experimentalConfig: experimentalConfig,
-                cache: cache
-            )
-        }
+        return ZenzaiTypoCandidateGenerator.generate(
+            context: zenzContext,
+            leftSideContext: leftSideContext,
+            composingText: composingText,
+            inputStyle: inputStyle,
+            experimentalConfig: experimentalConfig,
+            cache: cache
+        )
     }
 }

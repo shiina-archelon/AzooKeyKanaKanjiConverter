@@ -11,6 +11,7 @@ package typealias llama_seq_id = Int32
 package struct llama_context_params {
     package var seed: Int
     package var n_ctx: Int
+    package var n_seq_max: Int
     package var n_threads: Int32
     package var n_threads_batch: Int32
     package var n_batch: Int
